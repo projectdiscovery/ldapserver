@@ -27,6 +27,14 @@ type Server struct {
 	// DefaultMaxMessageSize.
 	MaxMessageSize int
 
+	// MaxConcurrentRequests is the number of requests of one client that may
+	// be processed at the same time. When it is reached the server stops
+	// reading from that client until one of them finishes, so a client that
+	// sends requests without reading the responses is held back by TCP
+	// instead of growing the server's memory. Zero means
+	// DefaultMaxConcurrentRequests.
+	MaxConcurrentRequests int
+
 	// DumpMessages adds the hex dump of every message read from or written
 	// to a client to the log. Messages carry bind passwords, SASL credentials
 	// and entry attributes in clear: enable it for protocol debugging only.
@@ -63,6 +71,17 @@ func (s *Server) maxMessageSize() int {
 		return DefaultMaxMessageSize
 	}
 	return s.MaxMessageSize
+}
+
+// DefaultMaxConcurrentRequests is the limit applied to the requests of one
+// client when Server.MaxConcurrentRequests is zero.
+const DefaultMaxConcurrentRequests = 32
+
+func (s *Server) maxConcurrentRequests() int {
+	if s == nil || s.MaxConcurrentRequests <= 0 {
+		return DefaultMaxConcurrentRequests
+	}
+	return s.MaxConcurrentRequests
 }
 
 // NewServer return a LDAP Server

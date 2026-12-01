@@ -138,6 +138,7 @@ func (c *client) serve() {
 	}
 
 	c.requestList = make(map[int]*Message)
+	inFlight := make(chan struct{}, c.srv.maxConcurrentRequests())
 
 	for {
 
@@ -168,11 +169,6 @@ func (c *client) serve() {
 		}
 		log(c.Addr().String(), "<<< %d - %s - %d bytes%s", c.Numero, message.ProtocolOpName(), len(messagePacket.bytes), c.dump(messagePacket.bytes))
 
-		// TODO: Use a implementation to limit runnuning request by client
-		// solution 1 : when the buffered output channel is full, send a busy
-		// solution 2 : when 10 client requests (goroutines) are running, send a busy message
-		// And when the limit is reached THEN send a BusyLdapMessage
-
 		// When message is an UnbindRequest, stop serving
 		if _, ok := message.ProtocolOp().(ldap.UnbindRequest); ok {
 			return
@@ -189,10 +185,31 @@ func (c *client) serve() {
 			}
 		}
 
+		// An AbandonRequest must reach a request that holds one of the slots
+		// below, so it does not wait for one. It is handled here, not in a
+		// goroutine, so a client cannot start an unbounded number of them; a
+		// handler that writes a response holds up the reader instead.
+		if _, ok := message.ProtocolOp().(ldap.AbandonRequest); ok {
+			c.wg.Add(1)
+			c.ProcessRequestMessage(&message)
+			continue
+		}
+
+		// Wait for a free slot before reading the next request, so the number
+		// of requests waiting for their responses to be written is bounded.
+		select {
+		case inFlight <- struct{}{}:
+		case <-c.srv.chDone:
+			return
+		}
+
 		// TODO: go/non go routine choice should be done in the ProcessRequestMessage
 		// not in the client.serve func
 		c.wg.Add(1)
-		go c.ProcessRequestMessage(&message)
+		go func() {
+			defer func() { <-inFlight }()
+			c.ProcessRequestMessage(&message)
+		}()
 	}
 
 }
