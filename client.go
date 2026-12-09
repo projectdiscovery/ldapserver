@@ -2,6 +2,7 @@ package ldapserver
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -69,7 +70,7 @@ func (c *client) Addr() net.Addr {
 }
 
 func (c *client) ReadPacket() (*messagePacket, error) {
-	mP, err := readMessagePacket(c.br)
+	mP, err := readMessagePacket(c.br, c.srv.maxMessageSize())
 	c.rawData = make([]byte, len(mP.bytes))
 	copy(c.rawData, mP.bytes)
 	return mP, err
@@ -162,10 +163,10 @@ func (c *client) serve() {
 		message, err := messagePacket.readMessage()
 
 		if err != nil {
-			log(c.Addr().String(), "Error reading Message : %s\n\t%x", err.Error(), messagePacket.bytes)
+			log(c.Addr().String(), "Error reading Message (%d bytes) : %s%s", len(messagePacket.bytes), err.Error(), c.dump(messagePacket.bytes))
 			continue
 		}
-		log(c.Addr().String(), "<<< %d - %s - hex=%x", c.Numero, message.ProtocolOpName(), messagePacket)
+		log(c.Addr().String(), "<<< %d - %s - %d bytes%s", c.Numero, message.ProtocolOpName(), len(messagePacket.bytes), c.dump(messagePacket.bytes))
 
 		// TODO: Use a implementation to limit runnuning request by client
 		// solution 1 : when the buffered output channel is full, send a busy
@@ -232,9 +233,18 @@ func (c *client) close() {
 	log(c.Addr().String(), "client [%d] connection closed", c.Numero)
 }
 
+// dump returns the hex form of a message for the log, or nothing unless the
+// server opted in: message bytes can carry credentials.
+func (c *client) dump(b []byte) string {
+	if c.srv == nil || !c.srv.DumpMessages {
+		return ""
+	}
+	return fmt.Sprintf(" - hex=%x", b)
+}
+
 func (c *client) writeMessage(m *ldap.LDAPMessage) {
 	data, _ := m.Write()
-	log(c.Addr().String(), ">>> %d - %s - hex=%x", c.Numero, m.ProtocolOpName(), data.Bytes())
+	log(c.Addr().String(), ">>> %d - %s - %d bytes%s", c.Numero, m.ProtocolOpName(), len(data.Bytes()), c.dump(data.Bytes()))
 	c.bw.Write(data.Bytes())
 	c.bw.Flush()
 }

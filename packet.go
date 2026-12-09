@@ -2,23 +2,25 @@ package ldapserver
 
 import (
 	"bufio"
+	stdbytes "bytes"
 	"fmt"
 	"io"
 
 	ldap "github.com/vjeantet/goldap/message"
 )
 
-// MaxMessageSize is the largest LDAP message body length, in bytes, that the server reads.
-var MaxMessageSize = 1 << 20
+// DefaultMaxMessageSize is the limit applied to incoming LDAP messages when
+// Server.MaxMessageSize is zero.
+const DefaultMaxMessageSize = 4 << 20
 
 type messagePacket struct {
 	bytes []byte
 }
 
-func readMessagePacket(br *bufio.Reader) (*messagePacket, error) {
+func readMessagePacket(br *bufio.Reader, maxSize int) (*messagePacket, error) {
 	var err error
 	var bytes *[]byte
-	bytes, err = readLdapMessageBytes(br)
+	bytes, err = readLdapMessageBytes(br, maxSize)
 
 	if err == nil {
 		messagePacket := &messagePacket{bytes: *bytes}
@@ -31,7 +33,7 @@ func readMessagePacket(br *bufio.Reader) (*messagePacket, error) {
 func (msg *messagePacket) readMessage() (m ldap.LDAPMessage, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("invalid packet received hex=%x, %#v", msg.bytes, r)
+			err = fmt.Errorf("invalid packet received (%d bytes): %v", len(msg.bytes), r)
 		}
 	}()
 
@@ -51,15 +53,30 @@ func decodeMessage(bytes []byte) (ret ldap.LDAPMessage, err error) {
 
 // BELLOW SHOULD BE IN ROOX PACKAGE
 
-func readLdapMessageBytes(br *bufio.Reader) (ret *[]byte, err error) {
-	var bytes []byte
+// readLdapMessageBytes reads one LDAP message. The length announced in its
+// header comes from the client, so it is checked against maxSize before
+// anything is allocated, and the content is read into a buffer that grows
+// with the bytes actually received.
+func readLdapMessageBytes(br *bufio.Reader, maxSize int) (ret *[]byte, err error) {
+	var header []byte
 	var tagAndLength ldap.TagAndLength
-	tagAndLength, err = readTagAndLength(br, &bytes)
+	tagAndLength, err = readTagAndLength(br, &header)
 	if err != nil {
 		return
 	}
-	err = readBody(br, &bytes, tagAndLength.Length)
-	return &bytes, err
+	if tagAndLength.Length > maxSize {
+		err = fmt.Errorf("message of %d bytes exceeds the limit of %d bytes", tagAndLength.Length, maxSize)
+		return
+	}
+	buf := stdbytes.NewBuffer(header)
+	if _, err = io.CopyN(buf, br, int64(tagAndLength.Length)); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return
+	}
+	bytes := buf.Bytes()
+	return &bytes, nil
 }
 
 // readTagAndLength parses an ASN.1 tag and length pair from a live connection
@@ -131,31 +148,7 @@ func readTagAndLength(conn *bufio.Reader, bytes *[]byte) (ret ldap.TagAndLength,
 			// }
 		}
 	}
-	// The buffer for the message body is allocated from this length before any
-	// of the body arrives, so a client must not be able to pick it freely.
-	if ret.Length > MaxMessageSize {
-		err = ldap.StructuralError{Msg: fmt.Sprintf("message length %d exceeds the %d byte limit", ret.Length, MaxMessageSize)}
-		return
-	}
-
 	return
-}
-
-// readBody reads length bytes from the connection in chunks, so the buffer
-// grows with the data that arrives and not with the length the client announces.
-func readBody(conn *bufio.Reader, bytes *[]byte, length int) error {
-	const chunk = 32 << 10
-	for length > 0 {
-		n := min(length, chunk)
-		start := len(*bytes)
-		*bytes = append(*bytes, make([]byte, n)...)
-		if _, err := io.ReadFull(conn, (*bytes)[start:]); err != nil {
-			*bytes = (*bytes)[:start]
-			return err
-		}
-		length -= n
-	}
-	return nil
 }
 
 // Read "length" bytes from the connection
