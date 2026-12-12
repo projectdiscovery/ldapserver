@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	ber "github.com/go-asn1-ber/asn1-ber"
 	ldap "github.com/vjeantet/goldap/message"
 )
 
@@ -250,5 +251,55 @@ func TestClientLimitWaitEndsAtReadTimeout(t *testing.T) {
 	}
 	if n := runtime.NumGoroutine(); n > before+1 {
 		t.Fatalf("expected at most %d goroutines after the connection closed, got %d", before+1, n)
+	}
+}
+
+// An AbandonRequest must reach the request that holds the only slot: with a
+// limit of 1, search 1 runs until it is abandoned, and search 3 can only start
+// once the Abandon(1) read before it has freed that slot.
+func TestClientAbandonReachesRequestHoldingTheSlot(t *testing.T) {
+	started := make(chan struct{})
+	routes := NewRouteMux()
+	routes.Search(func(w ResponseWriter, m *Message) {
+		if m.MessageID().Int() == 1 {
+			close(started)
+			<-m.Done
+		}
+		w.Write(NewSearchResultDoneResponse(LDAPResultSuccess))
+	})
+
+	server := NewServer()
+	server.MaxConcurrentRequests = 1
+	_ = server.Handle(routes)
+	conn := serveLimitTest(t, server)
+
+	if _, err := conn.Write(rawSearchRequest(1)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// Abandon(1) is only sent once search 1 runs, so it has a target.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("search 1 did not start")
+	}
+	abandon := []byte{0x30, 0x06, 0x02, 0x01, 0x02, 0x50, 0x01, 0x01} // id 2, Abandon(1)
+	if _, err := conn.Write(append(abandon, rawSearchRequest(3)...)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	done := map[int64]bool{}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for len(done) < 2 {
+		packet, err := ber.ReadPacket(conn)
+		if err != nil {
+			t.Fatalf("expected SearchResultDone for searches 1 and 3, got %v before: %v", done, err)
+		}
+		if len(packet.Children) >= 2 && packet.Children[1].ClassType == ber.ClassApplication &&
+			packet.Children[1].Tag == ber.Tag(ldap.TagSearchResultDone) {
+			done[packet.Children[0].Value.(int64)] = true
+		}
+	}
+	if !done[1] || !done[3] {
+		t.Fatalf("expected SearchResultDone for searches 1 and 3, got %v", done)
 	}
 }
