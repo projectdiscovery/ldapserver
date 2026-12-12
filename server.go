@@ -31,7 +31,11 @@ type Server struct {
 	// be processed at the same time. When it is reached the server stops
 	// reading from that client until one of them finishes, so a client that
 	// sends requests without reading the responses is held back by TCP
-	// instead of growing the server's memory. Zero means
+	// instead of growing the server's memory. If no request finishes within
+	// ReadTimeout the connection is closed, which abandons the requests still
+	// running; with a zero ReadTimeout the wait has no limit, and a client
+	// that disconnects while every slot is held by a request that ends only
+	// on Abandon or Cancel keeps its connection until Stop. Zero means
 	// DefaultMaxConcurrentRequests.
 	MaxConcurrentRequests int
 

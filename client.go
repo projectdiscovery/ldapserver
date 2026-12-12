@@ -197,9 +197,19 @@ func (c *client) serve() {
 
 		// Wait for a free slot before reading the next request, so the number
 		// of requests waiting for their responses to be written is bounded.
+		// The wait is bounded by ReadTimeout like a read: nothing here sees
+		// the client go away, and requests that end only on Abandon or Cancel
+		// release their slots only once close() abandons them.
+		var readTimeout <-chan time.Time
+		if c.srv.ReadTimeout != 0 {
+			readTimeout = time.After(c.srv.ReadTimeout)
+		}
 		select {
 		case inFlight <- struct{}{}:
 		case <-c.srv.chDone:
+			return
+		case <-readTimeout:
+			log(c.Addr().String(), "client %d: no request finished within the read timeout", c.Numero)
 			return
 		}
 

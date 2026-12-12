@@ -165,3 +165,90 @@ func TestClientLimitHoldsAgainstAbandons(t *testing.T) {
 	server.Stop()
 	<-served
 }
+
+// serveLimitTest starts server on a local listener and returns a raw client
+// connection to it. Cleanup closes the connection, then stops the server.
+func serveLimitTest(t *testing.T, server *Server) net.Conn {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server.Listener = ln
+	served := make(chan struct{})
+	go func() {
+		_ = server.serve()
+		close(served)
+	}()
+	t.Cleanup(func() {
+		server.Stop()
+		<-served
+	})
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// A client that fills every slot with requests that end only when abandoned
+// (like persistent searches), sends one more and disconnects must not keep
+// its connection: once ReadTimeout passes without a free slot the connection
+// is closed, which abandons the requests and releases their goroutines.
+func TestClientLimitWaitEndsAtReadTimeout(t *testing.T) {
+	const limit = 2
+
+	var started, ended atomic.Int64
+	routes := NewRouteMux()
+	routes.Search(func(w ResponseWriter, m *Message) {
+		started.Add(1)
+		defer ended.Add(1)
+		<-m.Done
+	})
+
+	closed := make(chan struct{})
+	server := NewServer()
+	server.MaxConcurrentRequests = limit
+	server.ReadTimeout = 300 * time.Millisecond
+	server.OnClientClose = func(net.Conn, any) { close(closed) }
+	_ = server.Handle(routes)
+	before := runtime.NumGoroutine()
+	conn := serveLimitTest(t, server)
+
+	var stream []byte
+	for i := 1; i <= limit+1; i++ {
+		stream = append(stream, rawSearchRequest(i)...)
+	}
+	if _, err := conn.Write(stream); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for started.Load() < limit && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if started.Load() != limit {
+		t.Fatalf("expected %d requests to start, got %d", limit, started.Load())
+	}
+	_ = conn.Close()
+
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("connection still open 5s after the client left (ReadTimeout %v); %d of %d requests ended",
+			server.ReadTimeout, ended.Load(), limit)
+	}
+	if ended.Load() != limit {
+		t.Fatalf("expected the %d running requests to be abandoned, %d ended", limit, ended.Load())
+	}
+
+	// The server's accept loop is the only goroutine left beyond the test's.
+	deadline = time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before+1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > before+1 {
+		t.Fatalf("expected at most %d goroutines after the connection closed, got %d", before+1, n)
+	}
+}
